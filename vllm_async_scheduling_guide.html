@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>vLLM Async Scheduling 原理详解</title>
+    <style>
+        :root {
+            --bg: #0d1117;
+            --bg-secondary: #161b22;
+            --bg-tertiary: #21262d;
+            --border: #30363d;
+            --text: #c9d1d9;
+            --text-muted: #8b949e;
+            --accent: #58a6ff;
+            --accent-green: #3fb950;
+            --accent-orange: #f0883e;
+            --accent-red: #f85149;
+            --accent-purple: #a371f7;
+            --code-bg: #161b22;
+            --font-mono: 'SF Mono', 'Fira Code', 'Cascadia Code', Consolas, monospace;
+            --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: var(--font-sans);
+            background: var(--bg);
+            color: var(--text);
+            line-height: 1.75;
+            font-size: 15px;
+        }
+
+        .container {
+            max-width: 960px;
+            margin: 0 auto;
+            padding: 40px 24px;
+        }
+
+        header {
+            text-align: center;
+            padding: 48px 0 36px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 40px;
+        }
+
+        header h1 {
+            font-size: 2.4rem;
+            font-weight: 700;
+            background: linear-gradient(135deg, var(--accent), var(--accent-purple));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+            margin-bottom: 12px;
+        }
+
+        header .subtitle {
+            color: var(--text-muted);
+            font-size: 1.05rem;
+        }
+
+        header .meta {
+            margin-top: 16px;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+        }
+
+        h2 {
+            font-size: 1.6rem;
+            font-weight: 600;
+            color: var(--accent);
+            margin: 48px 0 20px;
+            padding-bottom: 10px;
+            border-bottom: 2px solid var(--border);
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        h2 .num {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 36px;
+            height: 36px;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font-size: 1rem;
+            color: var(--accent);
+            font-weight: 700;
+        }
+
+        h3 {
+            font-size: 1.2rem;
+            font-weight: 600;
+            color: var(--accent-green);
+            margin: 32px 0 14px;
+        }
+
+        h4 {
+            font-size: 1rem;
+            font-weight: 600;
+            color: var(--accent-orange);
+            margin: 24px 0 10px;
+        }
+
+        p {
+            margin-bottom: 14px;
+        }
+
+        ul, ol {
+            margin: 14px 0 14px 24px;
+        }
+
+        li {
+            margin-bottom: 8px;
+        }
+
+        li > ul, li > ol {
+            margin-top: 6px;
+        }
+
+        code {
+            font-family: var(--font-mono);
+            background: var(--bg-tertiary);
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 0.88em;
+            color: var(--accent-purple);
+            border: 1px solid var(--border);
+        }
+
+        pre {
+            background: var(--code-bg);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 20px;
+            overflow-x: auto;
+            margin: 20px 0;
+            position: relative;
+        }
+
+        pre code {
+            background: transparent;
+            padding: 0;
+            border: none;
+            font-size: 0.85rem;
+            line-height: 1.7;
+            color: var(--text);
+        }
+
+        .code-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border);
+            border-bottom: none;
+            border-radius: 10px 10px 0 0;
+            padding: 10px 16px;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            margin-top: 20px;
+            margin-bottom: -1px;
+        }
+
+        .code-header + pre {
+            border-radius: 0 0 10px 10px;
+            margin-top: 0;
+        }
+
+        .code-lang {
+            font-weight: 600;
+            color: var(--accent);
+        }
+
+        .highlight-comment { color: #8b949e; }
+        .highlight-keyword { color: #ff7b72; }
+        .highlight-string { color: #a5d6ff; }
+        .highlight-func { color: #d2a8ff; }
+        .highlight-number { color: #79c0ff; }
+        .highlight-class { color: #ffa657; }
+
+        .flow-diagram {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 28px;
+            margin: 24px 0;
+            font-family: var(--font-mono);
+            font-size: 0.9rem;
+            line-height: 2;
+            text-align: center;
+            overflow-x: auto;
+        }
+
+        .flow-step {
+            display: inline-block;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 6px 16px;
+            margin: 4px;
+        }
+
+        .flow-step.cpu {
+            border-color: var(--accent-orange);
+            color: var(--accent-orange);
+        }
+
+        .flow-step.gpu {
+            border-color: var(--accent-green);
+            color: var(--accent-green);
+        }
+
+        .flow-arrow {
+            color: var(--text-muted);
+            margin: 0 8px;
+        }
+
+        .flow-loop {
+            color: var(--accent);
+            font-size: 1.4rem;
+            vertical-align: middle;
+        }
+
+        .comparison-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 24px 0;
+            font-size: 0.95rem;
+        }
+
+        .comparison-table th {
+            background: var(--bg-tertiary);
+            color: var(--accent);
+            font-weight: 600;
+            text-align: left;
+            padding: 14px 16px;
+            border: 1px solid var(--border);
+        }
+
+        .comparison-table td {
+            padding: 14px 16px;
+            border: 1px solid var(--border);
+            vertical-align: top;
+        }
+
+        .comparison-table tr:nth-child(even) td {
+            background: var(--bg-secondary);
+        }
+
+        .comparison-table tr:hover td {
+            background: var(--bg-tertiary);
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 2px 10px;
+            border-radius: 20px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            margin-left: 8px;
+        }
+
+        .badge.sync {
+            background: rgba(248, 81, 73, 0.15);
+            color: var(--accent-red);
+            border: 1px solid rgba(248, 81, 73, 0.3);
+        }
+
+        .badge.async {
+            background: rgba(63, 185, 80, 0.15);
+            color: var(--accent-green);
+            border: 1px solid rgba(63, 185, 80, 0.3);
+        }
+
+        .callout {
+            background: var(--bg-secondary);
+            border-left: 4px solid var(--accent);
+            border-radius: 0 8px 8px 0;
+            padding: 18px 22px;
+            margin: 24px 0;
+        }
+
+        .callout.info {
+            border-left-color: var(--accent);
+        }
+
+        .callout.tip {
+            border-left-color: var(--accent-green);
+        }
+
+        .callout.warning {
+            border-left-color: var(--accent-orange);
+        }
+
+        .callout-title {
+            font-weight: 700;
+            margin-bottom: 8px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .two-col {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            margin: 24px 0;
+        }
+
+        @media (max-width: 768px) {
+            .two-col {
+                grid-template-columns: 1fr;
+            }
+
+            header h1 {
+                font-size: 1.7rem;
+            }
+
+            .container {
+                padding: 24px 16px;
+            }
+        }
+
+        .file-ref {
+            font-family: var(--font-mono);
+            font-size: 0.82rem;
+            color: var(--text-muted);
+            background: var(--bg-tertiary);
+            padding: 12px 16px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            margin: 12px 0;
+        }
+
+        .file-ref strong {
+            color: var(--accent);
+        }
+
+        footer {
+            text-align: center;
+            padding: 40px 0 20px;
+            border-top: 1px solid var(--border);
+            margin-top: 60px;
+            color: var(--text-muted);
+            font-size: 0.85rem;
+        }
+
+        a {
+            color: var(--accent);
+            text-decoration: none;
+        }
+
+        a:hover {
+            text-decoration: underline;
+        }
+
+        .tag {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            font-weight: 500;
+            margin-right: 6px;
+        }
+
+        .tag.file { background: rgba(88, 166, 255, 0.15); color: var(--accent); }
+        .tag.line { background: rgba(163, 113, 247, 0.15); color: var(--accent-purple); }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>vLLM Async Scheduling 原理详解</h1>
+            <p class="subtitle">vLLM v1 引擎核心调度机制深度解析</p>
+            <p class="meta">基于 vLLM v0.19.1 源码分析 &middot; 2026年4月</p>
+        </header>
+
+        <div class="callout info">
+            <div class="callout-title">阅读指引</div>
+            <p>本文面向对 vLLM v1 架构有一定了解的读者，重点剖析 Async Scheduling 模块的设计原理、与同步模式的差异，以及关键代码路径。适合作为内部技术分享的参考资料。</p>
+        </div>
+
+        <h2><span class="num">1</span>核心文件位置</h2>
+
+        <div class="file-ref">
+            <strong>调度器实现</strong><br>
+            <span class="tag file">vllm/v1/core/sched/async_scheduler.py</span> — AsyncScheduler 类（61行）<br>
+            <span class="tag file">vllm/v1/core/sched/scheduler.py</span> — 基础 Scheduler 类（~2300行）<br>
+            <span class="tag file">vllm/v1/core/sched/output.py</span> — SchedulerOutput 数据结构<br>
+            <span class="tag file">vllm/v1/core/sched/interface.py</span> — 调度器接口抽象
+        </div>
+
+        <div class="file-ref">
+            <strong>引擎与执行器</strong><br>
+            <span class="tag file">vllm/v1/engine/core.py</span> — EngineCore 主循环<br>
+            <span class="tag file">vllm/v1/executor/uniproc_executor.py</span> — 单进程执行器<br>
+            <span class="tag file">vllm/v1/executor/multiproc_executor.py</span> — 多进程执行器
+        </div>
+
+        <div class="file-ref">
+            <strong>Model Runner（GPU 侧）</strong><br>
+            <span class="tag file">vllm/v1/worker/gpu_model_runner.py</span> — GPU 模型运行核心<br>
+            <span class="tag file">vllm/v1/worker/gpu_input_batch.py</span> — InputBatch 输入批处理
+        </div>
+
+        <div class="file-ref">
+            <strong>配置</strong><br>
+            <span class="tag file">vllm/config/scheduler.py</span> — SchedulerConfig（async_scheduling 开关）<br>
+            <span class="tag file">vllm/config/vllm.py</span> — VllmConfig（自动兼容性检测）
+        </div>
+
+        <h2><span class="num">2</span>不用 Async Scheduling（同步模式）</h2>
+
+        <p>这是 vLLM 最直观的执行流程。引擎 core 的主循环在 <code>engine/core.py:step()</code> 中实现：</p>
+
+        <div class="flow-diagram">
+            <span class="flow-step cpu">schedule()</span>
+            <span class="flow-arrow">→</span>
+            <span class="flow-step gpu">execute_model()</span>
+            <span class="flow-arrow">→</span>
+            <span class="flow-step gpu">sample_tokens()</span>
+            <span class="flow-arrow">→</span>
+            <span class="flow-step cpu">update_from_output()</span>
+            <br><br>
+            <span class="flow-loop">↻</span> 循环执行
+        </div>
+
+        <h3>每一步的具体工作</h3>
+
+        <ol>
+            <li><strong>schedule()</strong>（CPU）：调度器决定当前 step 调度哪些 request、每个 request 处理多少 token，生成 <code>SchedulerOutput</code></li>
+            <li><strong>execute_model()</strong>（GPU）：把 <code>SchedulerOutput</code> 交给 model runner 做 forward，计算 logits</li>
+            <li><strong>sample_tokens()</strong>（GPU/CPU）：根据 logits 采样得到新生成的 token</li>
+            <li><strong>update_from_output()</strong>（CPU）：scheduler 拿到采样结果，更新每个 request 的状态（追加 token、检查 stop、释放 KV cache 等）</li>
+        </ol>
+
+        <div class="callout warning">
+            <div class="callout-title">同步模式的关键瓶颈</div>
+            <ul>
+                <li>CPU 在 <code>schedule()</code> 时，GPU 空闲等待</li>
+                <li>GPU 在 <code>execute_model()</code> 时，CPU 调度器没事干</li>
+                <li>如果开了 <strong>speculative decoding</strong>，当前 step 生成的 draft token 需要同步回 CPU（<code>take_draft_token_ids()</code>），供下一次 <code>schedule()</code> 使用，带来显著的 CPU-GPU 同步开销</li>
+            </ul>
+        </div>
+
+        <h2><span class="num">3</span>使用 Async Scheduling（异步模式）</h2>
+
+        <p>核心变化在 <code>engine/core.py:step_with_batch_queue()</code>。启用 async scheduling 后：</p>
+
+        <ul>
+            <li><code>max_concurrent_batches</code> 从 <strong>1 变成 2</strong>（<code>executor/uniproc_executor.py:65</code>）</li>
+            <li>调度器类从 <code>Scheduler</code> 换成 <code>AsyncScheduler</code>（<code>config/scheduler.py:169</code>）</li>
+        </ul>
+
+        <h3>流水线化执行</h3>
+
+        <div class="flow-diagram">
+            Step N:   <span class="flow-step cpu">schedule</span> <span class="flow-arrow">→</span> <span class="flow-step gpu">execute_model</span> <span class="flow-arrow">→</span> [GPU busy]<br>
+                        <span class="flow-arrow">↑</span>　　　　　　　　　　　　　　　　　　　│<br>
+            Step N+1: <span class="flow-step cpu">schedule</span> <span class="flow-arrow">→</span> <span class="flow-step gpu">execute_model</span> <span class="flow-arrow">→</span> [GPU busy]<br>
+                        <span class="flow-arrow">↑</span>　　　　　　　　　　　　　　　　　　　│<br>
+            　　　　　...　　　　　　　　　　　　　　　　　　sample/update
+        </div>
+
+        <p><code>step_with_batch_queue()</code> 里的核心逻辑（三条规则）：</p>
+
+        <ol>
+            <li><strong>如果 batch queue 没满</strong>：先 <code>schedule()</code> 一个新的 batch，直接扔进 queue 让 GPU 执行，<strong>不等结果</strong>，立即返回</li>
+            <li><strong>如果 queue 满了</strong>：block 等待最早进 queue 的那个 batch 执行完，然后 <code>update_from_output()</code></li>
+            <li><strong>如果有 deferred sampling</strong>（比如 structured output 需要等上一步的 draft token）：把采样推迟到下一个 step</li>
+        </ol>
+
+        <div class="callout tip">
+            <div class="callout-title">核心收益</div>
+            <p>GPU 还在跑 Step N 的时候，CPU 已经开始准备 Step N+1 的 <code>SchedulerOutput</code> 了。CPU 调度和 GPU 计算实现 <strong>overlap</strong>，减少 GPU 空闲时间（bubble）。</p>
+        </div>
+
+        <h2><span class="num">4</span>Async Scheduling 的关键支撑机制</h2>
+
+        <p>只靠 queue 还不够，真正让 async 跑起来的是下面四个关键机制：</p>
+
+        <h3>4.1 num_output_placeholders — 提前占位</h3>
+
+        <p>在 <code>async_scheduler.py:_update_after_schedule()</code> 中，每调度完一个 request，会给它加占位符：</p>
+
+        <div class="code-header">
+            <span>async_scheduler.py</span>
+            <span class="code-lang">Python</span>
+        </div>
+        <pre><code><span class="highlight-comment"># 为每个 request 增加 output placeholders</span>
+request.num_output_placeholders += <span class="highlight-number">1</span> + cur_num_spec_tokens</code></pre>
+
+        <p>含义是：<strong>"我假设这个 request 下一步会生成 1 个新 token（可能还有几个 spec token），我先把它算进 <code>num_computed_tokens</code> 里"</strong>。</p>
+
+        <p>对应在 <code>scheduler.py:406</code> 的计算逻辑：</p>
+
+        <div class="code-header">
+            <span>scheduler.py</span>
+            <span class="code-lang">Python</span>
+        </div>
+        <pre><code>num_new_tokens = (
+    request.num_tokens_with_spec
+    + request.num_output_placeholders
+    - request.num_computed_tokens
+)</code></pre>
+
+        <p>这样调度器在准备下一步时，<strong>不需要等上一步的实际采样结果</strong>，直接用占位符来计算该调度多少 token。</p>
+
+        <p>等真正拿到采样结果后（<code>async_scheduler.py:_update_request_with_output</code>），再减去对应的 placeholder：</p>
+
+        <div class="code-header">
+            <span>async_scheduler.py</span>
+            <span class="code-lang">Python</span>
+        </div>
+        <pre><code>request.num_output_placeholders -= len(new_token_ids)
+<span class="highlight-keyword">assert</span> request.num_output_placeholders >= <span class="highlight-number">0</span></code></pre>
+
+        <h3>4.2 GPU 上保留采样结果 — 避免 CPU sync</h3>
+
+        <p>在同步模式下，采样得到的 token 需要立刻拷贝回 CPU，scheduler 才能知道生成了什么。async 模式下：</p>
+
+        <ul>
+            <li><code>gpu_model_runner.py:3418</code>：<code>self.input_batch.prev_sampled_token_ids = sampled_token_ids</code></li>
+            <li>下一步 <code>prepare_inputs</code> 时，直接从 GPU tensor 读取上一步的采样结果作为新的 <code>input_ids</code>，<strong>不需要等 CPU 拷贝完成</strong></li>
+        </ul>
+
+        <p>CPU 侧的拷贝走独立的 <code>async_output_copy_stream</code>，和 GPU compute 并行：</p>
+
+        <div class="code-header">
+            <span>gpu_model_runner.py</span>
+            <span class="code-lang">Python</span>
+        </div>
+        <pre><code><span class="highlight-keyword">if</span> self.use_async_scheduling:
+    self.async_output_copy_stream = torch.cuda.Stream()
+    self.prepare_inputs_event = torch.Event()</code></pre>
+
+        <h3>4.3 Spec Decode 的异步处理</h3>
+
+        <p>同步模式下，draft token 要在 <code>post_step()</code> 里通过 <code>take_draft_token_ids()</code> 取回 CPU。async 模式下：</p>
+
+        <ul>
+            <li>draft token 在 <code>sample_tokens()</code> 里直接在 GPU 上生成（<code>propose_draft_token_ids</code>）</li>
+            <li>如果不需要 structured output / penalties，<strong>甚至不需要拷贝到 CPU</strong>（<code>gpu_model_runner.py:4407</code>）</li>
+            <li>需要时才异步拷贝</li>
+        </ul>
+
+        <p>对于 async + spec decode，<code>gpu_model_runner.py:1218</code> 里还有个 optimistic 假设：</p>
+
+        <div class="code-header">
+            <span>gpu_model_runner.py</span>
+            <span class="code-lang">Python</span>
+        </div>
+        <pre><code><span class="highlight-comment"># 乐观假设所有 draft token 都被接受</span>
+req_state.output_token_ids.extend([-<span class="highlight-number">1</span>] * optimistic_num_accepted)
+
+<span class="highlight-comment"># 然后在 GPU kernel 里根据实际采样结果做 correction</span>
+<span class="highlight-comment"># 避免 CPU 同步</span></code></pre>
+
+        <h3>4.4 Pipeline Parallelism 的广播优化</h3>
+
+        <p>async + PP 时，采样结果通过 <strong>GPU broadcast</strong> 直接传给下一个 PP stage（<code>gpu_model_runner.py:4357</code>），而不是像同步模式那样通过 scheduler 在 CPU 上中转：</p>
+
+        <div class="code-header">
+            <span>gpu_model_runner.py</span>
+            <span class="code-lang">Python</span>
+        </div>
+        <pre><code><span class="highlight-keyword">def</span> <span class="highlight-func">_pp_broadcast_prev_sampled_token_ids</span>(self, sampled_token_ids):
+    <span class="highlight-comment"># 从最后一个 PP rank 广播 sampled token ids</span>
+    torch.distributed.broadcast(
+        sampled_token_ids, src=pp.rank, group=pp.device_group
+    )</code></pre>
+
+        <h2><span class="num">5</span>同步 vs 异步 对比总览</h2>
+
+        <table class="comparison-table">
+            <thead>
+                <tr>
+                    <th style="width:25%">维度</th>
+                    <th style="width:37.5%">同步模式 <span class="badge sync">SYNC</span></th>
+                    <th style="width:37.5%">Async Scheduling <span class="badge async">ASYNC</span></th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><strong>核心循环</strong></td>
+                    <td><code>step()</code> 串行执行</td>
+                    <td><code>step_with_batch_queue()</code> 流水线化</td>
+                </tr>
+                <tr>
+                    <td><strong>调度是否等 GPU</strong></td>
+                    <td>等，上一步完全结束才 schedule 下一步</td>
+                    <td>不等，queue 没满就继续 schedule</td>
+                </tr>
+                <tr>
+                    <td><strong>draft token 获取</strong></td>
+                    <td><code>post_step()</code> 通过 CPU 取回</td>
+                    <td>GPU 直接生成，可选异步拷 CPU</td>
+                </tr>
+                <tr>
+                    <td><strong>新 token 进下一步 input</strong></td>
+                    <td>CPU 拷贝 → scheduler 发回</td>
+                    <td>GPU tensor 直接复用（<code>prev_sampled_token_ids</code>）</td>
+                </tr>
+                <tr>
+                    <td><strong>采样与 CPU 调度</strong></td>
+                    <td>串行</td>
+                    <td>通过 <code>async_output_copy_stream</code> 并行</td>
+                </tr>
+                <tr>
+                    <td><strong>batch 并发数</strong></td>
+                    <td>1</td>
+                    <td>2（可 overlap）</td>
+                </tr>
+                <tr>
+                    <td><strong>适用 spec decode</strong></td>
+                    <td>全部方法</td>
+                    <td>仅 EAGLE / MTP / DraftModel / NGram GPU</td>
+                </tr>
+                <tr>
+                    <td><strong>PP stage 通信</strong></td>
+                    <td>CPU 中转</td>
+                    <td>GPU broadcast（<code>_pp_broadcast_prev_sampled_token_ids</code>）</td>
+                </tr>
+                <tr>
+                    <td><strong>主要收益</strong></td>
+                    <td>逻辑简单，易于调试</td>
+                    <td>降低 TPOT，提升 GPU 利用率</td>
+                </tr>
+            </tbody>
+        </table>
+
+        <h2><span class="num">6</span>配置与兼容性</h2>
+
+        <p>Async scheduling 的开关在 <code>SchedulerConfig</code> 中定义：</p>
+
+        <div class="code-header">
+            <span>config/scheduler.py</span>
+            <span class="code-lang">Python</span>
+        </div>
+        <pre><code>async_scheduling: bool | <span class="highlight-keyword">None</span> = <span class="highlight-keyword">None</span>
+<span class="highlight-comment"># None 表示自动判断（默认开启，除非有冲突）</span></code></pre>
+
+        <p>在 <code>vllm.py</code> 中的自动兼容性检测逻辑：</p>
+
+        <div class="code-header">
+            <span>config/vllm.py</span>
+            <span class="code-lang">Python</span>
+        </div>
+        <pre><code><span class="highlight-keyword">if</span> self.scheduler_config.async_scheduling <span class="highlight-keyword">is</span> <span class="highlight-keyword">None</span>:
+    <span class="highlight-comment"># 自动启用，除非有不兼容选项</span>
+    <span class="highlight-keyword">if</span> speculative_config <span class="highlight-keyword">and</span> not supported_method:
+        async_scheduling = <span class="highlight-keyword">False</span>
+    <span class="highlight-keyword">elif</span> not executor_supports_async_sched:
+        async_scheduling = <span class="highlight-keyword">False</span>
+    <span class="highlight-keyword">else</span>:
+        async_scheduling = <span class="highlight-keyword">True</span></code></pre>
+
+        <p><strong>当前限制</strong>（v0.19.1）：</p>
+
+        <ul>
+            <li>Speculative decoding 仅支持 EAGLE / MTP / DraftModel / NGram GPU 方法</li>
+            <li>不支持 <code>disable_padded_drafter_batch=True</code></li>
+            <li>需要 executor 支持（uniproc / multiproc / ray，PP size &le; 1 时生效）</li>
+            <li>启用 async scheduling 会自动禁用 cascade attention</li>
+        </ul>
+
+        <h2><span class="num">7</span>总结</h2>
+
+        <div class="two-col">
+            <div class="callout" style="margin:0">
+                <div class="callout-title">同步模式</div>
+                <p>调度 → 执行 → 采样 → 更新，一步一步来，CPU/GPU 互相等。</p>
+                <p>逻辑清晰，但 GPU 空闲时间多，尤其配合 speculative decoding 时 CPU sync 开销大。</p>
+            </div>
+            <div class="callout tip" style="margin:0">
+                <div class="callout-title">Async Scheduling</div>
+                <p>通过 <strong>batch queue + output placeholders + GPU-side token reuse</strong>，把 CPU 调度和 GPU 计算流水线化。</p>
+                <p>核心收益是减少 GPU 空闲时间（bubble），降低 TPOT，尤其在结合 speculative decoding 时效果更明显。</p>
+            </div>
+        </div>
+
+        <div class="callout tip">
+            <div class="callout-title">分享重点建议</div>
+            <p>建议重点讲解 <code>async_scheduler.py</code> 里两个重写的方法（<code>_update_after_schedule</code> 和 <code>_update_request_with_output</code>），以及 <code>scheduler.py:schedule()</code> 中 <code>num_output_placeholders</code> 的几处使用。60 行代码就能把核心逻辑覆盖到。</p>
+        </div>
+
+        <footer>
+            <p>基于 vLLM v0.19.1 源码分析 &middot; 整理日期：2026年4月21日</p>
+        </footer>
+    </div>
+</body>
+</html>

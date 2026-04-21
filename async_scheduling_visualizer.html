@@ -1,0 +1,925 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>vLLM Async Scheduling 交互式可视化</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        :root {
+            --bg: #0d1117;
+            --bg-secondary: #161b22;
+            --bg-tertiary: #21262d;
+            --border: #30363d;
+            --text: #c9d1d9;
+            --text-muted: #8b949e;
+            --cpu: #58a6ff;
+            --gpu: #3fb950;
+            --idle: #30363d;
+            --token: #f0883e;
+            --accent: #a371f7;
+            --danger: #f85149;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            min-height: 100vh;
+            overflow-x: hidden;
+        }
+        .header {
+            text-align: center;
+            padding: 24px;
+            border-bottom: 1px solid var(--border);
+        }
+        .header h1 {
+            font-size: 1.8rem;
+            background: linear-gradient(135deg, var(--cpu), var(--accent));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        .header p { color: var(--text-muted); margin-top: 6px; font-size: 0.9rem; }
+
+        .main {
+            display: grid;
+            grid-template-columns: 1fr 320px;
+            gap: 20px;
+            padding: 20px;
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+        @media (max-width: 900px) {
+            .main { grid-template-columns: 1fr; }
+        }
+
+        /* Timeline Area */
+        .timeline-container {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 20px;
+            position: relative;
+        }
+        .timeline-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 16px;
+        }
+        .timeline-header h2 { font-size: 1.1rem; color: var(--text); }
+        .mode-toggle {
+            display: flex;
+            background: var(--bg-tertiary);
+            border-radius: 8px;
+            padding: 3px;
+            border: 1px solid var(--border);
+        }
+        .mode-btn {
+            padding: 8px 20px;
+            border: none;
+            background: transparent;
+            color: var(--text-muted);
+            cursor: pointer;
+            border-radius: 6px;
+            font-size: 0.9rem;
+            font-weight: 600;
+            transition: all 0.3s;
+        }
+        .mode-btn.active {
+            background: var(--bg-secondary);
+            color: var(--text);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+        }
+        .mode-btn.sync-btn.active { color: var(--cpu); }
+        .mode-btn.async-btn.active { color: var(--gpu); }
+
+        #timelineCanvas {
+            width: 100%;
+            height: 320px;
+            background: var(--bg);
+            border-radius: 8px;
+            border: 1px solid var(--border);
+        }
+
+        /* Legend */
+        .legend {
+            display: flex;
+            gap: 20px;
+            margin-top: 12px;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            flex-wrap: wrap;
+        }
+        .legend-item { display: flex; align-items: center; gap: 6px; }
+        .legend-dot { width: 12px; height: 12px; border-radius: 3px; }
+        .legend-dot.cpu { background: var(--cpu); }
+        .legend-dot.gpu { background: var(--gpu); }
+        .legend-dot.idle { background: var(--idle); border: 1px solid #484f58; }
+        .legend-dot.token { background: var(--token); border-radius: 50%; }
+
+        /* Right Panel */
+        .side-panel { display: flex; flex-direction: column; gap: 16px; }
+        .panel-card {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+        }
+        .panel-card h3 {
+            font-size: 0.95rem;
+            color: var(--text);
+            margin-bottom: 12px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        /* Batch Queue */
+        .queue-slots {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .queue-slot {
+            height: 44px;
+            background: var(--bg);
+            border: 2px dashed var(--border);
+            border-radius: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            transition: all 0.3s;
+        }
+        .queue-slot.filled {
+            background: rgba(63, 185, 80, 0.1);
+            border-color: var(--gpu);
+            border-style: solid;
+            color: var(--gpu);
+            font-weight: 600;
+        }
+        .queue-label { font-size: 0.75rem; color: var(--text-muted); margin-bottom: 4px; }
+
+        /* Metrics */
+        .metric-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 10px 0;
+            border-bottom: 1px solid var(--border);
+        }
+        .metric-row:last-child { border-bottom: none; }
+        .metric-label { font-size: 0.85rem; color: var(--text-muted); }
+        .metric-value {
+            font-family: 'SF Mono', Consolas, monospace;
+            font-size: 1rem;
+            font-weight: 700;
+        }
+        .metric-value.good { color: var(--gpu); }
+        .metric-value.bad { color: var(--danger); }
+        .metric-value.neutral { color: var(--cpu); }
+
+        /* GPU Util Bar */
+        .util-bar-container { margin-top: 8px; }
+        .util-bar-bg {
+            height: 24px;
+            background: var(--bg);
+            border-radius: 12px;
+            overflow: hidden;
+            border: 1px solid var(--border);
+        }
+        .util-bar-fill {
+            height: 100%;
+            background: linear-gradient(90deg, var(--gpu), #2ea043);
+            border-radius: 12px;
+            transition: width 0.3s ease;
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            padding-right: 10px;
+            font-size: 0.75rem;
+            font-weight: 700;
+            color: white;
+            min-width: 40px;
+        }
+        .util-bar-fill.low {
+            background: linear-gradient(90deg, var(--danger), var(--token));
+        }
+
+        /* Controls */
+        .controls-area {
+            grid-column: 1 / -1;
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 20px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 24px;
+            align-items: center;
+            justify-content: center;
+        }
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            align-items: center;
+        }
+        .control-group label {
+            font-size: 0.8rem;
+            color: var(--text-muted);
+            font-weight: 500;
+        }
+        .btn-row { display: flex; gap: 8px; }
+        .control-btn {
+            padding: 10px 20px;
+            border: 1px solid var(--border);
+            background: var(--bg-tertiary);
+            color: var(--text);
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 0.9rem;
+            font-weight: 600;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .control-btn:hover {
+            background: var(--border);
+            border-color: var(--text-muted);
+        }
+        .control-btn.primary {
+            background: var(--cpu);
+            border-color: var(--cpu);
+            color: #fff;
+        }
+        .control-btn.primary:hover { background: #4a9eff; }
+
+        .slider-container {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        input[type="range"] {
+            -webkit-appearance: none;
+            width: 140px;
+            height: 6px;
+            background: var(--bg-tertiary);
+            border-radius: 3px;
+            outline: none;
+        }
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 18px;
+            height: 18px;
+            background: var(--cpu);
+            border-radius: 50%;
+            cursor: pointer;
+            border: 2px solid var(--bg);
+        }
+        .slider-value {
+            font-family: monospace;
+            font-size: 0.9rem;
+            color: var(--cpu);
+            min-width: 36px;
+        }
+
+        .toggle-switch {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .switch {
+            position: relative;
+            width: 48px;
+            height: 26px;
+        }
+        .switch input {
+            opacity: 0;
+            width: 0;
+            height: 0;
+        }
+        .switch-slider {
+            position: absolute;
+            cursor: pointer;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border);
+            border-radius: 26px;
+            transition: 0.3s;
+        }
+        .switch-slider:before {
+            position: absolute;
+            content: "";
+            height: 18px;
+            width: 18px;
+            left: 3px;
+            bottom: 3px;
+            background: var(--text-muted);
+            border-radius: 50%;
+            transition: 0.3s;
+        }
+        .switch input:checked + .switch-slider {
+            background: rgba(63, 185, 80, 0.2);
+            border-color: var(--gpu);
+        }
+        .switch input:checked + .switch-slider:before {
+            transform: translateX(22px);
+            background: var(--gpu);
+        }
+
+        /* Explanation area */
+        .explanation {
+            grid-column: 1 / -1;
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 20px;
+        }
+        .explanation h3 {
+            font-size: 1rem;
+            color: var(--accent);
+            margin-bottom: 12px;
+        }
+        .explanation-content {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+        }
+        @media (max-width: 700px) {
+            .explanation-content { grid-template-columns: 1fr; }
+        }
+        .exp-card {
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+        }
+        .exp-card h4 {
+            font-size: 0.9rem;
+            margin-bottom: 8px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .exp-card h4.sync-title { color: var(--cpu); }
+        .exp-card h4.async-title { color: var(--gpu); }
+        .exp-card p {
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            line-height: 1.6;
+        }
+        .exp-card ul {
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            margin-left: 18px;
+            line-height: 1.8;
+        }
+
+        /* Step indicator */
+        .step-indicator {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            background: rgba(13, 17, 23, 0.9);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 6px 12px;
+            font-family: monospace;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+        }
+        .step-indicator span { color: var(--accent); font-weight: 700; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>vLLM Async Scheduling 交互式可视化</h1>
+        <p>直观对比同步模式与异步调度模式下 CPU/GPU 的工作差异</p>
+    </div>
+
+    <div class="main">
+        <!-- Timeline -->
+        <div class="timeline-container">
+            <div class="timeline-header">
+                <h2>CPU / GPU 时间轴</h2>
+                <div class="mode-toggle">
+                    <button class="mode-btn sync-btn active" onclick="setMode('sync')">同步模式</button>
+                    <button class="mode-btn async-btn" onclick="setMode('async')">异步调度</button>
+                </div>
+            </div>
+            <canvas id="timelineCanvas"></canvas>
+            <div class="step-indicator">Step: <span id="stepNum">0</span></div>
+            <div class="legend">
+                <div class="legend-item"><div class="legend-dot cpu"></div>CPU 调度 (schedule/update)</div>
+                <div class="legend-item"><div class="legend-dot gpu"></div>GPU 执行 (execute_model)</div>
+                <div class="legend-item"><div class="legend-dot idle"></div>空闲等待</div>
+                <div class="legend-item"><div class="legend-dot token"></div>Token 传输</div>
+            </div>
+        </div>
+
+        <!-- Side Panel -->
+        <div class="side-panel">
+            <!-- Batch Queue -->
+            <div class="panel-card">
+                <h3>Batch Queue</h3>
+                <div class="queue-label">max_concurrent_batches = <span id="queueSizeLabel">1</span></div>
+                <div class="queue-slots" id="queueSlots">
+                    <div class="queue-slot" id="q0">Slot 0: 空闲</div>
+                    <div class="queue-slot" id="q1">Slot 1: 空闲</div>
+                </div>
+            </div>
+
+            <!-- GPU Utilization -->
+            <div class="panel-card">
+                <h3>GPU 利用率</h3>
+                <div class="util-bar-container">
+                    <div class="util-bar-bg">
+                        <div class="util-bar-fill" id="utilBar" style="width:0%">0%</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Metrics -->
+            <div class="panel-card">
+                <h3>性能指标</h3>
+                <div class="metric-row">
+                    <span class="metric-label">TPOT (ms)</span>
+                    <span class="metric-value bad" id="tpotVal">--</span>
+                </div>
+                <div class="metric-row">
+                    <span class="metric-label">吞吐量 (tokens/s)</span>
+                    <span class="metric-value good" id="throughputVal">--</span>
+                </div>
+                <div class="metric-row">
+                    <span class="metric-label">GPU 空闲时间占比</span>
+                    <span class="metric-value bad" id="idleVal">--</span>
+                </div>
+                <div class="metric-row">
+                    <span class="metric-label">当前模式</span>
+                    <span class="metric-value neutral" id="modeVal">同步</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Controls -->
+        <div class="controls-area">
+            <div class="control-group">
+                <label>播放控制</label>
+                <div class="btn-row">
+                    <button class="control-btn primary" id="playBtn" onclick="togglePlay()">
+                        <span id="playIcon">▶</span> <span id="playText">播放</span>
+                    </button>
+                    <button class="control-btn" onclick="resetSim()">⟲ 重置</button>
+                </div>
+            </div>
+            <div class="control-group">
+                <label>动画速度</label>
+                <div class="slider-container">
+                    <input type="range" id="speedSlider" min="0.1" max="3" step="0.1" value="0.5" oninput="updateSpeed(this.value)">
+                    <span class="slider-value" id="speedVal">0.5x</span>
+                </div>
+            </div>
+            <div class="control-group">
+                <label>Spec Decode</label>
+                <div class="toggle-switch">
+                    <label class="switch">
+                        <input type="checkbox" id="specToggle" onchange="toggleSpec()">
+                        <span class="switch-slider"></span>
+                    </label>
+                    <span style="font-size:0.85rem;color:var(--text-muted)" id="specLabel">关闭</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Explanation -->
+        <div class="explanation">
+            <h3>工作原理对比</h3>
+            <div class="explanation-content">
+                <div class="exp-card">
+                    <h4 class="sync-title">同步模式 (SYNC)</h4>
+                    <ul>
+                        <li>CPU 调度与 GPU 执行 <strong>串行</strong>进行</li>
+                        <li>每个 step: schedule → execute → sample → update</li>
+                        <li>CPU 在 schedule 时 GPU 空闲，GPU 执行时 CPU 空闲</li>
+                        <li>spec decode 的 draft token 需同步回 CPU</li>
+                        <li>batch queue 大小为 1，无法流水线化</li>
+                    </ul>
+                </div>
+                <div class="exp-card">
+                    <h4 class="async-title">异步调度 (ASYNC)</h4>
+                    <ul>
+                        <li>CPU 调度与 GPU 执行 <strong>并行重叠</strong></li>
+                        <li>batch queue 大小为 2，可同时存在两个 batch</li>
+                        <li>GPU 执行 Step N 时，CPU 已开始准备 Step N+1</li>
+                        <li>采样结果保留在 GPU，下一步直接复用</li>
+                        <li>通过 num_output_placeholders 提前占位调度</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // ============ Configuration ============
+        const canvas = document.getElementById('timelineCanvas');
+        const ctx = canvas.getContext('2d');
+
+        let mode = 'sync';
+        let isPlaying = false;
+        let speed = 0.5;
+        let specDecode = false;
+
+        // Phase definitions (duration in virtual ms)
+        const D = {
+            schedule: 80,
+            execute: 200,
+            sample: 40,
+            update: 60,
+            idle: 30,
+            specPropose: 50
+        };
+
+        // Rendering scale
+        const PX_PER_MS = 2.5;
+        const CPU_Y = 55;
+        const GPU_Y = 185;
+        const TRACK_H = 50;
+
+        // Simulation state
+        let simTime = 0;
+        let lastFrame = 0;
+        let phases = [];
+        let particles = [];
+        let stepCount = 0;
+        let gpuIdleAccum = 0;
+        let gpuBusyAccum = 0;
+        let totalTokens = 0;
+
+        // Cycle state machines
+        let syncPhaseIdx = 0;
+        let nextSyncPhaseTime = 0;
+        let asyncCpuCycleStart = 0;
+        let asyncGpuCycleStart = 0;
+
+        // Resize
+        function resize() {
+            const rect = canvas.getBoundingClientRect();
+            canvas.width = rect.width * window.devicePixelRatio;
+            canvas.height = rect.height * window.devicePixelRatio;
+            ctx.setTransform(window.devicePixelRatio, 0, 0, window.devicePixelRatio, 0, 0);
+        }
+        resize();
+        window.addEventListener('resize', resize);
+
+        // ============ Phase Spawning ============
+        function spawnPhase(start, dur, type, track, label) {
+            phases.push({ start, end: start + dur, type, track, label });
+        }
+
+        function spawnSyncPhases() {
+            const cycleLen = D.schedule + D.idle + D.execute + (specDecode ? D.specPropose : 0) + D.sample + D.update + D.idle;
+            const base = Math.floor(simTime / cycleLen) * cycleLen;
+            if (base < nextSyncPhaseTime) return;
+
+            let t = base;
+            spawnPhase(t, D.schedule, 'schedule', 'cpu', 'schedule()');
+            t += D.schedule;
+            spawnPhase(t, D.idle, 'idle', 'gpu', 'GPU waiting');
+            t += D.idle;
+            const execDur = D.execute + (specDecode ? D.specPropose : 0);
+            spawnPhase(t, execDur, 'execute', 'gpu', specDecode ? 'execute + propose' : 'execute_model()');
+            t += execDur;
+            spawnPhase(t, D.sample, 'sample', 'gpu', 'sample_tokens()');
+            emitTokenParticles(t + D.sample);
+            t += D.sample;
+            spawnPhase(t, D.update, 'update', 'cpu', 'update_from_output()');
+            t += D.update;
+            spawnPhase(t, D.idle, 'idle', 'cpu', 'CPU waiting');
+
+            nextSyncPhaseTime = base + cycleLen;
+        }
+
+        function spawnAsyncPhases() {
+            const cpuCycle = D.schedule + D.update + 10;
+            const gpuCycle = D.execute + (specDecode ? D.specPropose : 0) + D.sample + 10;
+
+            // CPU cycle
+            while (asyncCpuCycleStart <= simTime + 1000) {
+                spawnPhase(asyncCpuCycleStart, D.schedule, 'schedule', 'cpu', 'schedule()');
+                spawnPhase(asyncCpuCycleStart + D.schedule + 5, D.update, 'update', 'cpu', 'update()');
+                asyncCpuCycleStart += cpuCycle;
+            }
+
+            // GPU cycle
+            while (asyncGpuCycleStart <= simTime + 1000) {
+                const execDur = D.execute + (specDecode ? D.specPropose : 0);
+                spawnPhase(asyncGpuCycleStart, execDur, 'execute', 'gpu', specDecode ? 'execute + propose' : 'execute_model()');
+                spawnPhase(asyncGpuCycleStart + execDur, D.sample, 'sample', 'gpu', 'sample()');
+                emitTokenParticles(asyncGpuCycleStart + execDur + D.sample);
+                asyncGpuCycleStart += gpuCycle;
+            }
+        }
+
+        function emitTokenParticles(time) {
+            for (let i = 0; i < 3; i++) {
+                particles.push({
+                    birth: time,
+                    progress: 0,
+                    speed: 0.015 + Math.random() * 0.008,
+                    offset: (Math.random() - 0.5) * 50
+                });
+            }
+            totalTokens += 3;
+        }
+
+        // ============ Drawing ============
+        function draw() {
+            const W = canvas.width / window.devicePixelRatio;
+            const H = canvas.height / window.devicePixelRatio;
+            ctx.clearRect(0, 0, W, H);
+
+            // Viewport: center on simTime
+            const viewX = simTime * PX_PER_MS - W * 0.55;
+
+            // Background
+            ctx.fillStyle = '#0d1117';
+            ctx.fillRect(0, 0, W, H);
+
+            // Track labels
+            ctx.font = 'bold 13px sans-serif';
+            ctx.fillStyle = '#8b949e';
+            ctx.fillText('CPU Scheduler', 12, CPU_Y - 18);
+            ctx.fillText('GPU Executor', 12, GPU_Y - 18);
+
+            // Track backgrounds
+            ctx.fillStyle = '#161b22';
+            ctx.fillRect(0, CPU_Y, W, TRACK_H);
+            ctx.fillRect(0, GPU_Y, W, TRACK_H);
+            ctx.strokeStyle = '#30363d';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(0, CPU_Y, W, TRACK_H);
+            ctx.strokeRect(0, GPU_Y, W, TRACK_H);
+
+            // Draw phases
+            for (const p of phases) {
+                const x1 = p.start * PX_PER_MS - viewX;
+                const x2 = p.end * PX_PER_MS - viewX;
+                if (x2 < -20 || x1 > W + 20) continue;
+
+                const y = p.track === 'cpu' ? CPU_Y : GPU_Y;
+                const clampedX1 = Math.max(0, x1);
+                const clampedX2 = Math.min(W, x2);
+                const pw = clampedX2 - clampedX1;
+                if (pw <= 0) continue;
+
+                // Fill color
+                if (p.type === 'schedule') ctx.fillStyle = 'rgba(88, 166, 255, 0.85)';
+                else if (p.type === 'execute') ctx.fillStyle = 'rgba(63, 185, 80, 0.8)';
+                else if (p.type === 'sample') ctx.fillStyle = 'rgba(46, 160, 67, 0.7)';
+                else if (p.type === 'update') ctx.fillStyle = 'rgba(88, 166, 255, 0.6)';
+                else ctx.fillStyle = 'rgba(48, 54, 61, 0.4)';
+
+                ctx.fillRect(clampedX1, y + 2, pw, TRACK_H - 4);
+
+                // Border for active phases
+                if (simTime >= p.start && simTime < p.end) {
+                    ctx.strokeStyle = '#fff';
+                    ctx.lineWidth = 2;
+                    ctx.strokeRect(clampedX1, y + 2, pw, TRACK_H - 4);
+                }
+
+                // Label
+                if (pw > 35) {
+                    ctx.fillStyle = '#fff';
+                    ctx.font = '10px sans-serif';
+                    ctx.textAlign = 'center';
+                    ctx.fillText(p.label, clampedX1 + pw / 2, y + TRACK_H / 2 + 4);
+                    ctx.textAlign = 'left';
+                }
+            }
+
+            // Draw token particles
+            for (const p of particles) {
+                const age = simTime - p.birth;
+                if (age < 0) continue;
+                const progress = Math.min(age / 120, 1);
+                const baseX = W * 0.55 + p.offset;
+                const fromY = GPU_Y + TRACK_H / 2;
+                const toY = CPU_Y + TRACK_H / 2;
+                const x = baseX;
+                const y = fromY + (toY - fromY) * progress;
+                const alpha = 1 - progress;
+
+                ctx.beginPath();
+                ctx.arc(x, y, 4, 0, Math.PI * 2);
+                ctx.fillStyle = `rgba(240, 136, 62, ${alpha})`;
+                ctx.fill();
+                // Glow
+                ctx.beginPath();
+                ctx.arc(x, y, 8, 0, Math.PI * 2);
+                ctx.fillStyle = `rgba(240, 136, 62, ${alpha * 0.3})`;
+                ctx.fill();
+            }
+
+            // Current time line
+            const timeX = W * 0.55;
+            ctx.strokeStyle = '#a371f7';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.moveTo(timeX, CPU_Y - 12);
+            ctx.lineTo(timeX, GPU_Y + TRACK_H + 12);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            // Time label
+            ctx.fillStyle = '#a371f7';
+            ctx.font = 'bold 12px monospace';
+            ctx.fillText(`t=${Math.floor(simTime)}ms`, timeX + 6, CPU_Y - 14);
+
+            // Now indicator arrow
+            ctx.fillStyle = '#a371f7';
+            ctx.beginPath();
+            ctx.moveTo(timeX - 6, CPU_Y - 8);
+            ctx.lineTo(timeX + 6, CPU_Y - 8);
+            ctx.lineTo(timeX, CPU_Y - 2);
+            ctx.fill();
+        }
+
+        // ============ Update ============
+        function update(dt) {
+            if (!isPlaying) return;
+            simTime += dt * speed;
+
+            // Spawn new phases
+            if (mode === 'sync') {
+                spawnSyncPhases();
+            } else {
+                spawnAsyncPhases();
+            }
+
+            // Prune old phases
+            const viewX = simTime * PX_PER_MS - (canvas.width / window.devicePixelRatio) * 0.55;
+            phases = phases.filter(p => p.end * PX_PER_MS - viewX > -100);
+
+            // Prune old particles
+            particles = particles.filter(p => simTime - p.birth < 200);
+
+            // Update step counter (approximate)
+            const cycleLen = mode === 'sync'
+                ? D.schedule + D.idle + D.execute + (specDecode ? D.specPropose : 0) + D.sample + D.update + D.idle
+                : D.execute + (specDecode ? D.specPropose : 0) + D.sample + 10;
+            const newStep = Math.floor(simTime / cycleLen);
+            if (newStep > stepCount) {
+                stepCount = newStep;
+                document.getElementById('stepNum').textContent = stepCount;
+            }
+
+            // Calculate GPU utilization
+            calculateGPUUtil();
+            updateMetrics();
+            updateQueue();
+        }
+
+        function calculateGPUUtil() {
+            // Look at active phases in a window around simTime
+            const windowSize = 300;
+            let busy = 0, idle = 0;
+            for (const p of phases) {
+                if (p.track !== 'gpu') continue;
+                if (p.end < simTime - windowSize || p.start > simTime + windowSize) continue;
+                const overlapStart = Math.max(p.start, simTime - windowSize);
+                const overlapEnd = Math.min(p.end, simTime + windowSize);
+                if (overlapEnd <= overlapStart) continue;
+                if (p.type === 'idle') {
+                    idle += overlapEnd - overlapStart;
+                } else {
+                    busy += overlapEnd - overlapStart;
+                }
+            }
+            gpuBusyAccum = busy;
+            gpuIdleAccum = idle;
+        }
+
+        function updateMetrics() {
+            const total = gpuBusyAccum + gpuIdleAccum;
+            const util = total > 0 ? Math.round((gpuBusyAccum / total) * 100) : 0;
+            const bar = document.getElementById('utilBar');
+            bar.style.width = Math.max(util, 5) + '%';
+            bar.textContent = util + '%';
+            bar.classList.toggle('low', util < 50);
+
+            // TPOT estimate
+            const tpot = mode === 'sync'
+                ? D.schedule + D.idle + D.execute + (specDecode ? D.specPropose : 0) + D.sample + D.update + D.idle
+                : Math.max(D.schedule + D.update, D.execute + (specDecode ? D.specPropose : 0) + D.sample);
+            const tpotEl = document.getElementById('tpotVal');
+            tpotEl.textContent = Math.round(tpot) + 'ms';
+            tpotEl.className = 'metric-value ' + (tpot > 300 ? 'bad' : 'good');
+
+            // Throughput
+            const timeSec = simTime / 1000;
+            const tp = timeSec > 0 ? Math.round((totalTokens / timeSec) * 10) : 0;
+            document.getElementById('throughputVal').textContent = tp;
+
+            // Idle ratio
+            const idleRatio = total > 0 ? Math.round((gpuIdleAccum / total) * 100) : 0;
+            const idleEl = document.getElementById('idleVal');
+            idleEl.textContent = idleRatio + '%';
+            idleEl.className = 'metric-value ' + (idleRatio > 20 ? 'bad' : 'good');
+        }
+
+        function updateQueue() {
+            const q0 = document.getElementById('q0');
+            const q1 = document.getElementById('q1');
+            const label = document.getElementById('queueSizeLabel');
+
+            if (mode === 'sync') {
+                label.textContent = '1';
+                q0.textContent = 'Slot 0: 处理中';
+                q0.className = 'queue-slot filled';
+                q1.textContent = 'Slot 1: 空闲';
+                q1.className = 'queue-slot';
+            } else {
+                label.textContent = '2';
+                // Check what's in the queue
+                const gpuActive = phases.some(p => p.track === 'gpu' && p.type !== 'idle' && p.start <= simTime && p.end > simTime);
+                const gpuPending = phases.some(p => p.track === 'gpu' && p.type !== 'idle' && p.start > simTime && p.start <= simTime + 200);
+
+                q0.textContent = gpuActive ? 'Slot 0: 执行中' : 'Slot 0: 空闲';
+                q0.className = gpuActive ? 'queue-slot filled' : 'queue-slot';
+                q1.textContent = gpuPending ? 'Slot 1: 已调度' : 'Slot 1: 空闲';
+                q1.className = gpuPending ? 'queue-slot filled' : 'queue-slot';
+            }
+        }
+
+        // ============ Animation Loop ============
+        function loop(timestamp) {
+            if (!lastFrame) lastFrame = timestamp;
+            const dt = timestamp - lastFrame;
+            lastFrame = timestamp;
+
+            update(dt);
+            draw();
+            requestAnimationFrame(loop);
+        }
+
+        // ============ Controls ============
+        function setMode(newMode) {
+            mode = newMode;
+            document.querySelector('.sync-btn').classList.toggle('active', mode === 'sync');
+            document.querySelector('.async-btn').classList.toggle('active', mode === 'async');
+            document.getElementById('modeVal').textContent = mode === 'sync' ? '同步' : '异步';
+            resetSim();
+        }
+
+        function togglePlay() {
+            isPlaying = !isPlaying;
+            document.getElementById('playIcon').textContent = isPlaying ? '⏸' : '▶';
+            document.getElementById('playText').textContent = isPlaying ? '暂停' : '播放';
+            document.getElementById('playBtn').classList.toggle('primary', !isPlaying);
+        }
+
+        function resetSim() {
+            simTime = 0;
+            phases = [];
+            particles = [];
+            stepCount = 0;
+            gpuIdleAccum = 0;
+            gpuBusyAccum = 0;
+            totalTokens = 0;
+            nextSyncPhaseTime = 0;
+            asyncCpuCycleStart = 0;
+            asyncGpuCycleStart = 0;
+            document.getElementById('stepNum').textContent = '0';
+            document.getElementById('tpotVal').textContent = '--';
+            document.getElementById('throughputVal').textContent = '--';
+            document.getElementById('idleVal').textContent = '--';
+            document.getElementById('utilBar').style.width = '0%';
+            document.getElementById('utilBar').textContent = '0%';
+            // Pre-spawn initial phases
+            if (mode === 'async') {
+                asyncGpuCycleStart = 0;
+                asyncCpuCycleStart = 0;
+            }
+        }
+
+        function updateSpeed(val) {
+            speed = parseFloat(val);
+            document.getElementById('speedVal').textContent = speed.toFixed(1) + 'x';
+        }
+
+        function toggleSpec() {
+            specDecode = document.getElementById('specToggle').checked;
+            document.getElementById('specLabel').textContent = specDecode ? '开启' : '关闭';
+            resetSim();
+        }
+
+        // Start
+        requestAnimationFrame(loop);
+    </script>
+</body>
+</html>
